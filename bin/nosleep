@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+DEFAULT_DURATION_INPUT="${NOSLEEP_DEFAULT_DURATION:-1h}"
+STATE_ROOT="${NOSLEEP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/nosleep}"
+PID_FILE="$STATE_ROOT/timer.pid"
+DEADLINE_FILE="$STATE_ROOT/timer.deadline"
+PMSET_BIN="${NOSLEEP_PMSET_BIN:-$(command -v pmset)}"
+SUDO_MODE="${NOSLEEP_SUDO_MODE:-sudo}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  nosleep on [duration]
+  nosleep off
+  nosleep status
+
+Examples:
+  nosleep on            # 1 hour
+  nosleep on 90m
+  nosleep on 2h
+  nosleep on forever
+  nosleep off
+  nosleep status
+
+Notes:
+  - Manual on/off changes require an administrator password because pmset is changed system-wide.
+  - The default timer is 1 hour.
+  - Auto-off uses the privileged session created by "nosleep on", so it does not ask for a password again.
+EOF
+}
+
+ensure_requirements() {
+  if [ -z "$PMSET_BIN" ] || [ ! -x "$PMSET_BIN" ]; then
+    echo "pmset が見つかりません。macOS で実行してください。" >&2
+    exit 1
+  fi
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_ROOT"
+}
+
+run_privileged() {
+  if [ "$(id -u)" -eq 0 ] || [ "$SUDO_MODE" = "direct" ]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+parse_duration_seconds() {
+  local input="${1:-$DEFAULT_DURATION_INPUT}"
+  local value unit
+
+  case "$input" in
+    forever|infinite|none|off|--no-timer)
+      echo "0"
+      return 0
+      ;;
+  esac
+
+  if [[ "$input" =~ ^([0-9]+)([smhd]?)$ ]]; then
+    value="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    case "$unit" in
+      ""|s) echo "$value" ;;
+      m) echo $((value * 60)) ;;
+      h) echo $((value * 3600)) ;;
+      d) echo $((value * 86400)) ;;
+      *)
+        ;;
+    esac
+    return 0
+  fi
+
+  echo "無効な時間指定です: $input" >&2
+  echo "例: 45m / 1h / 2h / forever" >&2
+  exit 1
+}
+
+format_duration() {
+  local seconds="$1"
+
+  if [ "$seconds" -le 0 ]; then
+    echo "なし"
+    return 0
+  fi
+
+  if (( seconds % 3600 == 0 )); then
+    echo "$((seconds / 3600))時間"
+    return 0
+  fi
+
+  if (( seconds % 60 == 0 )); then
+    echo "$((seconds / 60))分"
+    return 0
+  fi
+
+  echo "${seconds}秒"
+}
+
+format_deadline() {
+  local deadline="$1"
+  date -r "$deadline" '+%Y-%m-%d %H:%M:%S %Z'
+}
+
+power_snapshot() {
+  "$PMSET_BIN" -g | awk '
+    /SleepDisabled/ ||
+    /^[[:space:]]*standby[[:space:]]/ ||
+    /^[[:space:]]*sleep[[:space:]]/ ||
+    /^[[:space:]]*displaysleep[[:space:]]/ ||
+    /^[[:space:]]*tcpkeepalive[[:space:]]/ ||
+    /^[[:space:]]*womp[[:space:]]/
+  '
+}
+
+read_sleep_disabled() {
+  "$PMSET_BIN" -g | awk '/SleepDisabled/ { print $2; exit }'
+}
+
+clear_timer_files() {
+  rm -f "$PID_FILE" "$DEADLINE_FILE"
+}
+
+timer_process_exists() {
+  local pid="$1"
+
+  [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1
+}
+
+cancel_timer() {
+  local pid=""
+
+  if [ -f "$PID_FILE" ]; then
+    pid="$(cat "$PID_FILE")"
+  fi
+
+  if [ -n "$pid" ] && timer_process_exists "$pid"; then
+    run_privileged kill "$pid" >/dev/null 2>&1 || true
+  fi
+
+  clear_timer_files
+}
+
+schedule_auto_off() {
+  local duration_seconds="$1"
+  local deadline pid
+
+  cancel_timer
+
+  if [ "$duration_seconds" -le 0 ]; then
+    return 0
+  fi
+
+  deadline="$(( $(date +%s) + duration_seconds ))"
+  printf '%s\n' "$deadline" > "$DEADLINE_FILE"
+
+  if ! pid="$(
+    run_privileged env \
+      NOSLEEP_DURATION_SECONDS="$duration_seconds" \
+      NOSLEEP_STATE_DIR="$STATE_ROOT" \
+      NOSLEEP_PMSET_BIN="$PMSET_BIN" \
+      NOSLEEP_SUDO_MODE="$SUDO_MODE" \
+      /bin/bash -lc '
+        set -euo pipefail
+        nohup "'"$SCRIPT_PATH"'" __sleep-worker "$NOSLEEP_DURATION_SECONDS" >/dev/null 2>&1 &
+        echo $!
+      '
+  )"; then
+    clear_timer_files
+    return 1
+  fi
+
+  printf '%s\n' "$pid" > "$PID_FILE"
+  echo "$deadline"
+}
+
+print_timer_status() {
+  local now deadline pid remaining
+
+  now="$(date +%s)"
+
+  if [ ! -f "$DEADLINE_FILE" ]; then
+    echo "自動オフ: なし"
+    return 0
+  fi
+
+  deadline="$(cat "$DEADLINE_FILE")"
+  pid=""
+
+  if [ -f "$PID_FILE" ]; then
+    pid="$(cat "$PID_FILE")"
+  else
+    clear_timer_files
+    echo "自動オフ: なし"
+    return 0
+  fi
+
+  if [ -n "$pid" ] && ! timer_process_exists "$pid"; then
+    clear_timer_files
+    echo "自動オフ: なし"
+    return 0
+  fi
+
+  if [ "$deadline" -le "$now" ]; then
+    clear_timer_files
+    echo "自動オフ: 実行待ちなし"
+    return 0
+  fi
+
+  remaining="$((deadline - now))"
+  echo "自動オフ: $(format_deadline "$deadline") (残り $(format_duration "$remaining"))"
+}
+
+apply_on_settings() {
+  run_privileged "$PMSET_BIN" -a disablesleep 1
+  run_privileged "$PMSET_BIN" -a sleep 0
+  run_privileged "$PMSET_BIN" -a displaysleep 0
+  run_privileged "$PMSET_BIN" -a standby 0
+  run_privileged "$PMSET_BIN" -a tcpkeepalive 1
+  run_privileged "$PMSET_BIN" -a womp 1
+}
+
+apply_off_settings() {
+  run_privileged "$PMSET_BIN" -a disablesleep 0
+  run_privileged "$PMSET_BIN" -a sleep 0
+  run_privileged "$PMSET_BIN" -a displaysleep 0
+  run_privileged "$PMSET_BIN" -a standby 0
+  run_privileged "$PMSET_BIN" -a tcpkeepalive 1
+  run_privileged "$PMSET_BIN" -a womp 1
+}
+
+turn_on() {
+  local duration_seconds="$1"
+  local deadline=""
+
+  apply_on_settings
+  deadline="$(schedule_auto_off "$duration_seconds")"
+
+  echo "✅ NoSleep を有効化しました"
+  echo "手動で切る: nosleep off"
+
+  if [ "$duration_seconds" -gt 0 ]; then
+    echo "自動オフ: $(format_deadline "$deadline") ($(format_duration "$duration_seconds"))"
+    echo "自動オフ時は追加のパスワードは不要です。"
+  else
+    echo "自動オフ: なし"
+  fi
+
+  echo "注意: クラムシェル中も Wi-Fi などの接続は維持されます。"
+  echo "注意: バッグの中など通気が悪い場所では熱がこもりやすいので、少し熱いと感じたら nosleep を切り忘れていないか確認してください。"
+  echo
+  power_snapshot
+}
+
+turn_off() {
+  cancel_timer
+  apply_off_settings
+
+  echo "✅ NoSleep を解除しました"
+  echo "補足: disablesleep のみ OFF に戻し、sleep 0 / displaysleep 0 / standby 0 / tcpkeepalive 1 / womp 1 は維持します。"
+  echo "補足: スクリーンセーバーやオフ時の細かな挙動を変えたい場合は、自分の AI に相談しながら調整してください。"
+  echo
+  power_snapshot
+}
+
+show_status() {
+  local disabled
+
+  disabled="$(read_sleep_disabled)"
+  echo "=== pmset ==="
+  power_snapshot
+  echo
+
+  if [ "$disabled" = "1" ]; then
+    echo "状態: 有効"
+  else
+    echo "状態: 無効"
+  fi
+
+  print_timer_status
+}
+
+run_sleep_worker() {
+  local duration_seconds="${1:-0}"
+
+  sleep "$duration_seconds"
+  apply_off_settings
+  clear_timer_files
+}
+
+main() {
+  local command="${1:-on}"
+
+  ensure_requirements
+  ensure_state_dir
+
+  case "$command" in
+    on)
+      if [ "$#" -gt 2 ]; then
+        usage
+        exit 1
+      fi
+      turn_on "$(parse_duration_seconds "${2:-$DEFAULT_DURATION_INPUT}")"
+      ;;
+    off)
+      if [ "$#" -ne 1 ]; then
+        usage
+        exit 1
+      fi
+      turn_off
+      ;;
+    status)
+      if [ "$#" -ne 1 ]; then
+        usage
+        exit 1
+      fi
+      show_status
+      ;;
+    __sleep-worker)
+      if [ "$#" -ne 2 ]; then
+        echo "__sleep-worker requires a duration in seconds" >&2
+        exit 1
+      fi
+      run_sleep_worker "$2"
+      ;;
+    __parse-duration)
+      if [ "$#" -ne 2 ]; then
+        echo "__parse-duration requires one duration argument" >&2
+        exit 1
+      fi
+      parse_duration_seconds "$2"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
